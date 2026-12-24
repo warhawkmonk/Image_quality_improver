@@ -1,4 +1,29 @@
+# Virtual environments
 env/
-model/
 venv/
+.venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+
+# IDE & agent runtime files
+.idea/
+.vscode/
+.github/modernize/
+
+# Local third-party dataset & generated preview images (never redistribute)
 image_folder/
+sample_assets/
+model/**/*.png
+model/*.png
+
+# Large binary dataset caches inside model/ (keep .pth checkpoints and results.json)
+model/**/*.npy
+model/*.npy
+
+# OS metadata
+.DS_Store
+Thumbs.db

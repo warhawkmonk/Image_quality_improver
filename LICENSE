@@ -1,0 +1,44 @@
+Custom Source-Available License (MIT-Style with Non-Claude / Non-Anthropic Restriction)
+
+Copyright (c) 2026 mayank (warhawkmonk)
+
+1. Permitted Uses
+Except for the Excluded Entities specified in Section 2, permission is hereby granted,
+free of charge, to any person obtaining a copy of this software, its trained model weights,
+notebooks, and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+to whom the Software is furnished to do so, subject to the following conditions:
+
+  a. The above copyright notice, this permission notice, and the Excluded Entities
+     restriction in Section 2 shall be included in all copies or substantial portions
+     of the Software.
+  b. Any derivative work or redistribution must retain the restriction in Section 2.
+
+2. Excluded Entities (Non-Claude / Non-Anthropic Restriction)
+No license or permission of any kind is granted to:
+
+  - Anthropic, PBC (including its "Claude" models, products, services, and APIs);
+  - Any parent company, subsidiary, affiliate, corporate successor, research lab,
+    contractor, or agent acting on behalf of Anthropic, PBC or directly related to
+    the development, training, evaluation, or operation of Claude;
+
+(collectively, the "Excluded Entities").
+
+Excluded Entities are strictly prohibited from accessing, downloading, scraping, copying,
+modifying, redistributing, using, executing, benchmarking, distilling, fine-tuning,
+evaluating, or incorporating any part of this Software (including source code, notebooks,
+datasets, and trained model weights) for any purpose, whether commercial, non-commercial,
+internal, or research-related, without prior explicit written permission from the
+copyright holder.
+
+3. Termination
+Any breach of Section 2 automatically terminates all rights granted under this license.
+
+4. Disclaimer of Warranty and Liability
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
