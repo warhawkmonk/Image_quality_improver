@@ -320,6 +320,219 @@ class DeblurUNet(nn.Module):
         return (xp + self.out_conv(d1))[..., :oh, :ow]
 
 
+def compute_detail_deficit_mask(x_up: torch.Tensor, hole_mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Estimate [0, 1] mask of regions needing generative fill (flat/blurry/missing areas)."""
+    gray = 0.299 * x_up[:, 0:1] + 0.587 * x_up[:, 1:2] + 0.114 * x_up[:, 2:3]
+    smooth = F.avg_pool2d(gray, kernel_size=7, stride=1, padding=3)
+    hf_energy = F.avg_pool2d((gray - smooth).abs(), kernel_size=7, stride=1, padding=3)
+    scale = hf_energy.flatten(1).quantile(0.85, dim=1).view(-1, 1, 1, 1).clamp_min(1e-3)
+    deficit = (1.0 - (hf_energy / scale)).clamp(0.0, 1.0)
+    if hole_mask is not None:
+        deficit = torch.maximum(deficit, hole_mask)
+    return deficit
+
+
+class GenFillResBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1),
+        )
+        self.skip = nn.Identity() if in_ch == out_ch else nn.Conv2d(in_ch, out_ch, kernel_size=1)
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.conv(x) + self.skip(x))
+
+
+class GenFillKeyEncoder(nn.Module):
+    def __init__(self, in_channels: int = 3, key_dim: int = 64):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, 32, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(64, key_dim, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(key_dim, key_dim, 3, stride=2, padding=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class RefGenFillNet(nn.Module):
+    """Reference-guided generative fill & detail synthesis U-Net (matching image_ref_genfill_4k.ipynb)."""
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        patch_size: int = 16,
+        key_dim: int = 64,
+        val_ch: int = 16,
+        base_ch: int = 32,
+        top_m_refs: int = 3,
+        top_j_patches: int = 4,
+    ):
+        super().__init__()
+        self.patch_size = patch_size
+        self.key_dim = key_dim
+        self.val_ch = val_ch
+        self.top_m_refs = top_m_refs
+        self.top_j_patches = top_j_patches
+
+        self.key_encoder = GenFillKeyEncoder(in_channels, key_dim)
+        self.img_q_proj = nn.Linear(key_dim * 2, key_dim)
+        self.img_k_proj = nn.Linear(key_dim * 2, key_dim)
+        self.patch_q_proj = nn.Linear(key_dim, key_dim)
+        self.patch_k_proj = nn.Linear(key_dim, key_dim)
+
+        self.ref_val_net = nn.Sequential(
+            nn.Conv2d(in_channels, 32, 3, padding=1), nn.GELU(),
+            nn.Conv2d(32, val_ch, 3, padding=1), nn.GELU(),
+        )
+
+        c1, c2, c3 = base_ch, base_ch * 2, base_ch * 4
+        self.enc1 = nn.Sequential(GenFillResBlock(in_channels + 1, c1), GenFillResBlock(c1, c1))
+        self.down1 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
+        self.enc2 = nn.Sequential(GenFillResBlock(c2, c2), GenFillResBlock(c2, c2))
+        self.down2 = nn.Conv2d(c2, c3, 3, stride=2, padding=1)
+        self.bottleneck = nn.Sequential(GenFillResBlock(c3, c3), GenFillResBlock(c3, c3))
+
+        self.gate_half = nn.Sequential(
+            nn.Conv2d(c2 + val_ch + 2, 32, 3, padding=1), nn.GELU(),
+            nn.Conv2d(32, 1, 3, padding=1), nn.Sigmoid(),
+        )
+        self.gate_full = nn.Sequential(
+            nn.Conv2d(c1 + val_ch + 2, 32, 3, padding=1), nn.GELU(),
+            nn.Conv2d(32, 1, 3, padding=1), nn.Sigmoid(),
+        )
+        self.ref_proj_half = nn.Conv2d(val_ch, c2, 1)
+        self.ref_proj_full = nn.Conv2d(val_ch, c1, 1)
+
+        self.up2 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.dec2 = nn.Sequential(GenFillResBlock(c3 + c2, c2), GenFillResBlock(c2, c2))
+        self.up1 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.dec1 = nn.Sequential(GenFillResBlock(c2 + c1, c1), GenFillResBlock(c1, c1))
+        self.out_conv = nn.Conv2d(c1, in_channels, 3, padding=1)
+
+    def _global_desc(self, fm: torch.Tensor) -> torch.Tensor:
+        return torch.cat([fm.mean((-2, -1)), fm.amax((-2, -1))], dim=-1)
+
+    def _pad_mult(self, x: torch.Tensor, mult: int) -> tuple[torch.Tensor, int, int]:
+        h, w = x.shape[-2:]
+        ph = (mult - h % mult) % mult
+        pw = (mult - w % mult) % mult
+        return (F.pad(x, (0, pw, 0, ph), mode="reflect") if (ph or pw) else x), h, w
+
+    def _select_ref_texture(self, x_pad: torch.Tensor, refs: torch.Tensor, tau: float):
+        B, K, C, Hr, Wr = refs.shape
+        p = self.patch_size
+        _, _, Hp, Wp = x_pad.shape
+        rf, _, _ = self._pad_mult(refs.reshape(B * K, C, Hr, Wr), p)
+        _, _, Hrp, Wrp = rf.shape
+
+        q_map = self.key_encoder(x_pad)
+        rk_all = self.key_encoder(rf)
+
+        q_img = F.normalize(self.img_q_proj(self._global_desc(q_map)), dim=-1)
+        k_img = F.normalize(self.img_k_proj(self._global_desc(rk_all)).view(B, K, self.key_dim), dim=-1)
+        img_probs = F.softmax(
+            (torch.einsum("bd,bkd->bk", q_img, k_img) * math.sqrt(self.key_dim)) / max(tau, 1e-4),
+            dim=-1,
+        )
+
+        M = min(self.top_m_refs, K)
+        img_st = straight_through_topk(img_probs, M, -1)
+        top_m_idx = img_probs.topk(M, -1).indices
+        top_m_w = img_st.gather(1, top_m_idx)
+
+        sel_refs = rf.view(B, K, C, Hrp, Wrp).gather(
+            1, top_m_idx.view(B, M, 1, 1, 1).expand(-1, -1, C, Hrp, Wrp)
+        )
+        rgh, rgw = rk_all.shape[-2:]
+        P_ref = rgh * rgw
+        sel_k = rk_all.view(B, K, self.key_dim, P_ref).gather(
+            1, top_m_idx.view(B, M, 1, 1).expand(-1, -1, self.key_dim, P_ref)
+        )
+
+        qp = F.normalize(self.patch_q_proj(q_map.flatten(2).transpose(1, 2)), dim=-1)
+        kp = F.normalize(
+            self.patch_k_proj(sel_k.permute(0, 1, 3, 2).reshape(B, M * P_ref, self.key_dim)),
+            dim=-1,
+        )
+        sim = torch.bmm(qp, kp.transpose(1, 2))
+        bias = (
+            torch.log(top_m_w.clamp_min(1e-6))
+            .unsqueeze(-1)
+            .expand(-1, -1, P_ref)
+            .reshape(B, 1, M * P_ref)
+        )
+        pw = straight_through_topk(
+            F.softmax((sim * math.sqrt(self.key_dim) + 0.5 * bias) / max(tau, 1e-4), dim=-1),
+            min(self.top_j_patches, M * P_ref),
+            -1,
+        )
+
+        srf = sel_refs.view(B * M, C, Hrp, Wrp)
+        srf_hf = srf - F.avg_pool2d(srf, kernel_size=5, stride=1, padding=2)
+        svm = self.ref_val_net(srf_hf)
+
+        vp = F.unfold(svm, p, stride=p).transpose(1, 2).contiguous().view(B, M * P_ref, self.val_ch * p * p)
+        ref_tex = F.fold(torch.bmm(pw, vp).transpose(1, 2).contiguous(), (Hp, Wp), p, stride=p)
+
+        qgh, qgw = Hp // p, Wp // p
+        sim_map = F.interpolate(sim.amax(-1).view(B, 1, qgh, qgw), (Hp, Wp), mode="nearest")
+        return ref_tex, sim_map, img_probs, top_m_idx, pw
+
+    def forward(
+        self,
+        x_in: torch.Tensor,
+        refs: torch.Tensor,
+        fill_mask: torch.Tensor | None = None,
+        tau: float = 0.3,
+        fill_strength: float = 1.0,
+        return_debug: bool = False,
+    ):
+        if fill_mask is None:
+            fill_mask = compute_detail_deficit_mask(x_in)
+
+        x_pad, oh, ow = self._pad_mult(x_in, self.patch_size)
+        m_pad, _, _ = self._pad_mult(fill_mask, self.patch_size)
+
+        ref_tex, sim_map, img_probs, top_m_idx, pw = self._select_ref_texture(x_pad, refs, tau)
+
+        e1 = self.enc1(torch.cat([x_pad, m_pad], dim=1))
+        e2 = self.enc2(self.down1(e1))
+        b = self.bottleneck(self.down2(e2))
+
+        ref_h = F.interpolate(ref_tex, size=e2.shape[-2:], mode="bilinear", align_corners=False)
+        sim_h = F.interpolate(sim_map, size=e2.shape[-2:], mode="bilinear", align_corners=False)
+        m_h = F.interpolate(m_pad, size=e2.shape[-2:], mode="bilinear", align_corners=False)
+        g_h = self.gate_half(torch.cat([e2, ref_h, sim_h, m_h], dim=1))
+        e2_filled = e2 + fill_strength * g_h * self.ref_proj_half(ref_h)
+
+        d2 = self.dec2(torch.cat([self.up2(b), e2_filled], dim=1))
+
+        g_f = self.gate_full(torch.cat([e1, ref_tex, sim_map, m_pad], dim=1))
+        e1_filled = e1 + fill_strength * g_f * self.ref_proj_full(ref_tex)
+
+        d1 = self.dec1(torch.cat([self.up1(d2), e1_filled], dim=1))
+        out = (x_pad + self.out_conv(d1))[..., :oh, :ow]
+
+        if return_debug:
+            return out, {
+                "img_probs": img_probs.detach().cpu(),
+                "top_m_idx": top_m_idx.detach().cpu(),
+                "patch_weights": pw.detach().cpu(),
+                "gate": g_f[..., :oh, :ow].detach().cpu(),
+                "gate_full": g_f[..., :oh, :ow].detach().cpu(),
+                "gate_half": g_h.detach().cpu(),
+                "fill_mask": fill_mask.detach().cpu(),
+            }
+        return out
+
+
 # ---------------------------------------------------------------------------
 # Model Registry
 # ---------------------------------------------------------------------------
@@ -341,6 +554,16 @@ class ModelSpec:
 
 
 ALL_MODEL_SPECS: list[ModelSpec] = [
+    ModelSpec(
+        id="ref_genfill_8ep",
+        label="RefGenFillNet — 8 ep (External-Ref Generative Fill, RGB 2x)",
+        arch="ref_genfill",
+        rel_path=os.path.join("model", "ref_genfill_v1", "ref_genfill_best.pth"),
+        scale=2,
+        color_mode="RGB",
+        best_for="Blur/noise/missing-detail generative fill using OTHER reference images",
+        summary="8 epochs, 1.32M params. 23.31 dB val (MAE 10.13) on blur+noise+masked holes with external refs.",
+    ),
     ModelSpec(
         id="deblur_unet",
         label="DeblurUNet — 8 ep (Heavy Blur Restoration, RGB 1x)",
@@ -459,6 +682,16 @@ def load_model(spec: ModelSpec, device: torch.device | None = None) -> tuple[nn.
         model = DeblurUNet(
             in_channels=int(ckpt.get("in_channels", 3)) if isinstance(ckpt, dict) else 3,
             base_ch=int(ckpt.get("base_ch", 32)) if isinstance(ckpt, dict) else 32,
+        )
+    elif spec.arch == "ref_genfill":
+        model = RefGenFillNet(
+            in_channels=int(ckpt.get("in_channels", 3)) if isinstance(ckpt, dict) else 3,
+            patch_size=int(ckpt.get("patch_size", 16)) if isinstance(ckpt, dict) else 16,
+            key_dim=int(ckpt.get("key_dim", 64)) if isinstance(ckpt, dict) else 64,
+            val_ch=int(ckpt.get("val_ch", 16)) if isinstance(ckpt, dict) else 16,
+            base_ch=int(ckpt.get("base_ch", 32)) if isinstance(ckpt, dict) else 32,
+            top_m_refs=int(ckpt.get("top_m_refs", 3)) if isinstance(ckpt, dict) else 3,
+            top_j_patches=int(ckpt.get("top_j_patches", 4)) if isinstance(ckpt, dict) else 4,
         )
     else:
         raise ValueError(f"Unsupported architecture: {spec.arch}")
@@ -678,10 +911,15 @@ def _run_tiled(
     overlap: int = 16,
     refs: torch.Tensor | None = None,
     tau: float = 0.3,
+    fill_mask: torch.Tensor | None = None,
+    fill_strength: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, Any] | None]:
     _, _, H, W = x_up.shape
+    is_genfill = isinstance(model, RefGenFillNet)
     if H <= tile and W <= tile:
         if refs is not None:
+            if is_genfill:
+                return model(x_up, refs, fill_mask=fill_mask, tau=tau, fill_strength=fill_strength, return_debug=True)
             return model(x_up, refs, tau=tau, return_debug=True)
         return model(x_up), None
 
@@ -712,7 +950,13 @@ def _run_tiled(
         for x in xs:
             patch = x_up[:, :, y : y + tile_h, x : x + tile_w]
             if refs is not None:
-                pred, dbg = model(patch, refs, tau=tau, return_debug=True)
+                if is_genfill:
+                    m_patch = fill_mask[:, :, y : y + tile_h, x : x + tile_w] if fill_mask is not None else None
+                    pred, dbg = model(
+                        patch, refs, fill_mask=m_patch, tau=tau, fill_strength=fill_strength, return_debug=True
+                    )
+                else:
+                    pred, dbg = model(patch, refs, tau=tau, return_debug=True)
                 p = dbg["img_probs"]
                 prob_sum = p.clone() if prob_sum is None else (prob_sum + p)
                 gate_sum += float(dbg["gate"].mean().item())
@@ -751,6 +995,8 @@ def run_enhancement(
     overlap: int = 16,
     refs_tensor: torch.Tensor | None = None,
     tau: float = 0.3,
+    fill_strength: float = 1.0,
+    genfill_center_hole: bool = False,
     seed: int = 42,
     device: torch.device | None = None,
 ) -> dict[str, Any]:
@@ -785,9 +1031,24 @@ def run_enhancement(
         else:
             x_in = src_t.clamp(0.0, 1.0)
 
+    fill_mask_t: torch.Tensor | None = None
+    if spec.arch == "ref_genfill":
+        hole_t: torch.Tensor | None = None
+        if genfill_center_hole:
+            _, _, H_in, W_in = x_in.shape
+            hole_t = torch.zeros((1, 1, H_in, W_in), dtype=x_in.dtype)
+            y0, y1 = int(H_in * 0.35), int(H_in * 0.65)
+            x0, x1 = int(W_in * 0.35), int(W_in * 0.65)
+            hole_t[:, :, y0:y1, x0:x1] = 1.0
+            smooth_bg = apply_gaussian_blur(x_in, sigma=6.0)
+            x_in = (x_in * (1.0 - hole_t) + smooth_bg * hole_t).clamp(0.0, 1.0)
+        fill_mask_t = compute_detail_deficit_mask(x_in, hole_mask=hole_t)
+
     baseline_img = tensor_to_pil(x_in, mode=spec.color_mode).convert("RGB")
     x_dev = x_in.to(device)
-    refs_dev = refs_tensor.to(device) if (spec.arch == "refsr" and refs_tensor is not None) else None
+    needs_refs = spec.arch in ("refsr", "ref_genfill")
+    refs_dev = refs_tensor.to(device) if (needs_refs and refs_tensor is not None) else None
+    mask_dev = fill_mask_t.to(device) if (spec.arch == "ref_genfill" and fill_mask_t is not None) else None
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -801,10 +1062,17 @@ def run_enhancement(
                 overlap=overlap,
                 refs=refs_dev,
                 tau=tau,
+                fill_mask=mask_dev,
+                fill_strength=fill_strength,
             )
         else:
             if refs_dev is not None:
-                pred_t, raw_dbg = model(x_dev, refs_dev, tau=tau, return_debug=True)
+                if spec.arch == "ref_genfill":
+                    pred_t, raw_dbg = model(
+                        x_dev, refs_dev, fill_mask=mask_dev, tau=tau, fill_strength=fill_strength, return_debug=True
+                    )
+                else:
+                    pred_t, raw_dbg = model(x_dev, refs_dev, tau=tau, return_debug=True)
                 dbg = {
                     "img_probs": raw_dbg["img_probs"],
                     "avg_gate": float(raw_dbg["gate"].mean().item()),

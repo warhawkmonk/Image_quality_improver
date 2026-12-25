@@ -60,7 +60,7 @@ def cached_dataset_refs(k: int, seed: int) -> tuple[Any, list[Image.Image]]:
 def _render_refsr_debug(dbg: dict[str, Any] | None, ref_pils: list[Image.Image]) -> None:
     if not dbg or not ref_pils:
         return
-    with st.expander("RefSR reference selection & gate diagnostics", expanded=False):
+    with st.expander("External reference selection & gate diagnostics", expanded=False):
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Avg Gate", f"{dbg['avg_gate']:.2f}")
         c2.metric("Selection Entropy", f"{dbg['entropy']:.2f} / {dbg['max_entropy']:.2f}")
@@ -207,7 +207,7 @@ with st.sidebar:
             st.caption(f"Scale: `{sel.scale}×` · Mode: `{sel.color_mode}` · Path: `{sel.rel_path}`")
     else:
         default_cmp = [
-            mid for mid in ["deblur_unet", "sr_clean_8ep", "sr_noisy_8ep", "refsr_noisy_8ep"] if mid in spec_by_id
+            mid for mid in ["ref_genfill_8ep", "deblur_unet", "sr_clean_8ep", "sr_noisy_8ep", "refsr_noisy_8ep"] if mid in spec_by_id
         ] or [available_models[0].id]
         selected_ids = st.multiselect(
             "Models to compare",
@@ -258,14 +258,17 @@ with st.sidebar:
         tile_size = st.select_slider("Tile size (px)", options=[96, 128, 192, 256, 384, 512], value=128)
         overlap = st.slider("Tile overlap (px)", min_value=0, max_value=64, value=16, step=8)
 
-    needs_refsr = any(s.arch == "refsr" for s in selected_specs)
+    needs_refsr = any(s.arch in ("refsr", "ref_genfill") for s in selected_specs)
+    needs_genfill = any(s.arch == "ref_genfill" for s in selected_specs)
     ref_source = "Dataset pool"
     ref_k = 6
     ref_seed = 42
     ref_tau = 0.3
+    fill_strength = 1.0
+    genfill_center_hole = False
     uploaded_refs: list[Any] = []
     if needs_refsr:
-        with st.expander("RefSR reference settings", expanded=True):
+        with st.expander("External reference settings (RefSR / RefGenFill)", expanded=True):
             ref_source = st.radio(
                 "Reference source",
                 ["Dataset pool", "Upload custom references"],
@@ -286,8 +289,22 @@ with st.sidebar:
                 max_value=1.5,
                 value=0.3,
                 step=0.05,
-                help="Lower tau makes RefSR focus more sharply on the top matching reference patches.",
+                help="Lower tau focuses more sharply on the top matching reference patches.",
             )
+            if needs_genfill:
+                fill_strength = st.slider(
+                    "Generative fill strength",
+                    min_value=0.0,
+                    max_value=1.5,
+                    value=1.0,
+                    step=0.05,
+                    help="Controls how strongly external reference textures are injected into blurry/missing areas.",
+                )
+                genfill_center_hole = st.toggle(
+                    "Simulate center hole (generative fill test)",
+                    value=False,
+                    help="Blurs out the center 30% of the input so you can see RefGenFillNet fill it using external references.",
+                )
 
 # ---------------------------------------------------------------------------
 # Main Tabs
@@ -367,7 +384,8 @@ with tab_run:
         run_btn = st.button("Enhance Image", type="primary")
         run_key = (
             spec.id, input_name, input_img.size, simulate, blur_sigma, gauss_std, sparse_ratio, sim_seed,
-            use_tiling, tile_size, overlap, ref_source, ref_k, ref_seed, ref_tau, len(uploaded_refs),
+            use_tiling, tile_size, overlap, ref_source, ref_k, ref_seed, ref_tau,
+            fill_strength, genfill_center_hole, len(uploaded_refs),
         )
         if run_btn or st.session_state.get("auto_ran_key") != run_key:
             with st.spinner(f"Running {spec.label} on CPU..."):
@@ -386,6 +404,8 @@ with tab_run:
                     overlap=overlap,
                     refs_tensor=refs_tensor,
                     tau=ref_tau,
+                    fill_strength=fill_strength,
+                    genfill_center_hole=genfill_center_hole,
                     seed=int(sim_seed),
                 )
             st.session_state["last_single"] = (spec, meta, res)
@@ -432,7 +452,7 @@ with tab_run:
                 type="primary",
             )
 
-            if spec.arch == "refsr":
+            if spec.arch in ("refsr", "ref_genfill"):
                 _render_refsr_debug(res["debug"], ref_pils)
 
     # ------------------------------------------------------------------
@@ -459,6 +479,8 @@ with tab_run:
                     overlap=overlap,
                     refs_tensor=refs_tensor,
                     tau=ref_tau,
+                    fill_strength=fill_strength,
+                    genfill_center_hole=genfill_center_hole,
                     seed=int(sim_seed),
                 )
                 results_list.append((spec, res))
